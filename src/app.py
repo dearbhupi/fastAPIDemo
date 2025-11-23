@@ -1,50 +1,76 @@
-from fastapi import FastAPI, HTTPException
-from src import schemas
-from src.db import Post, create_db, get_async_session
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from contextlib import contextmanager, asynccontextmanager
+# src/app.py
+from fastapi import FastAPI, File, UploadFile, Form, Depends
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import asynccontextmanager
+import uuid
+
+from src.db import Post, create_db, get_async_session  # renamed function
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await create_db()
+    await create_db()   # create tables on startup
     yield
 
 
-
-app = FastAPI()
-
-text_posts ={1: {"title": "New Post", "Content": "First Post of the day"},
-             2: {"title": "Second Post", "Content": "Second Post of the day"},
-             3: {"title": "learn Python", "Content": "Learn Python"},
-             4: {"title": "learn SQL", "Content": "SQL is awesome"},
-             5: {"title": "learn C#", "Content": "C# is fun"},
-             6: {"title": "learn FastAPI", "Content": "FastAPI is fast"},
-             7: {"title": "learn SQLALCHEMY", "Content": "SQLALCHEMY is a middle man called ORM"},
-             8: {"title": "Learn DSA", "Content": "Most important thing to do"},}
-#
-# @app.get("/posts")
-# def get_posts():
-#     return text_posts
+app = FastAPI(
+    title="TechTim FastAPI Upload App",
+    lifespan=lifespan
+)
 
 
+@app.post("/upload")
+async def upload_file(
+    file: UploadFile = File(...),
+    caption: str = Form(""),                              # optional caption
+    session: AsyncSession = Depends(get_async_session)
+):
+    # Simple fake URL (you can replace with real file storage later)
+    fake_url = f"https://fakeimg.com/600x400?text={file.filename}&id={uuid.uuid4()}"
 
-#query PARAMETER
+    filename = file.filename or "unknown"
+    ext = filename.lower().split(".")[-1] if "." in filename else ""
+    file_type = "photo" if ext in {"jpg", "jpeg", "png", "pdf", "gif", "webp"} else "video"
 
-@app.get("/posts")
-def get_query_posts(limit: int = None):
-    if limit:
-        return list(text_posts.values())[:limit]
-    return text_posts
+    # THIS WAS THE MAIN BUG → caption or None → None violates NOT NULL
+    post = Post(
+        caption=caption.strip() or "No caption provided",   # ← never None!
+        url=fake_url,
+        file_type=file_type,
+        file_name=filename,
+    )
 
-@app.get("/posts/{id}")
-def get_post(id: int):
-    if id not in text_posts:
-        raise HTTPException(status_code=404, detail="Post not found")
-    return text_posts.get(id)
+    session.add(post)
+    await session.commit()
+    await session.refresh(post)
 
-@app.post("/posts")
-def create_post(post: schemas.PostCreate):
-    new_post={"title": post.title, "content": post.content}
-    text_posts[max(text_posts.keys()) +1] = new_post
-    return new_post
+    return {
+        "id": str(post.id),
+        "caption": post.caption,
+        "url": post.url,
+        "file_name": post.file_name,
+        "file_type": post.file_type,
+        "created_at": post.created_at.isoformat()
+    }
+
+
+@app.get("/feed")
+async def get_feed(session: AsyncSession = Depends(get_async_session)):
+    result = await session.execute(
+        select(Post).order_by(Post.created_at.desc())
+    )
+    posts = result.scalars().all()   # ← correct way with scalars()
+
+    # Return a clean list of dicts (no weird .data hack)
+    return [
+        {
+            "id": str(post.id),
+            "caption": post.caption or "",
+            "url": post.url,
+            "file_name": post.file_name,
+            "file_type": post.file_type,
+            "created_at": post.created_at.isoformat(),
+        }
+        for post in posts
+    ]
